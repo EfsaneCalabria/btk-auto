@@ -90,11 +90,11 @@ class AutoPilotWorker(QThread):
     progress = Signal(int, int)
     done = Signal()
 
-    # // İş parçacığı başlangıç ayarlarını ve takip sözlüklerini hazırlar - alper kaan
-    def __init__(self, automatic=True, speed_2x=True):
+    # // İşçiyi başlangıç ayarları ve seçili oynatma hızıyla hazırlar - alper kaan
+    def __init__(self, automatic=True, speed_rate=2.0):
         super().__init__()
         self.automatic = automatic
-        self.speed_2x = speed_2x
+        self.speed_rate = float(speed_rate)
         self.stop_requested = False
         self.paused = False
         self.context = None
@@ -301,30 +301,44 @@ class AutoPilotWorker(QThread):
         except Exception as exc:
             return False, str(exc)[:200]
 
-    # // Sayfa ve tüm iframe'lerdeki video elementlerinin oynatma hızını otomatik 2x yapar - alper kaan
-    def ensure_2x_speed(self, page):
-        js = r"""() => {
+    # // İzleme sırasında oynatma hızını canlı olarak günceller - alper kaan
+    def set_speed_rate(self, rate):
+        self.speed_rate = float(rate)
+        self.speed_logged_keys.clear()
+
+    # // Sayfa ve tüm iframe'lerdeki video elementlerinin oynatma hızını ayarlar (16x üstü için adım ilerletme uygular) - alper kaan
+    def ensure_playback_speed(self, page):
+        rate = self.speed_rate
+        js = r"""(targetRate) => {
           let changed = 0;
+          const nativeRate = Math.min(targetRate, 16);
           const videos = document.querySelectorAll('video');
           for (const v of videos) {
-            if (v.defaultPlaybackRate !== 2) {
-              v.defaultPlaybackRate = 2;
+            if (v.defaultPlaybackRate !== nativeRate) {
+              v.defaultPlaybackRate = nativeRate;
             }
-            if (v.playbackRate !== 2) {
-              v.playbackRate = 2;
+            if (v.playbackRate !== nativeRate) {
+              v.playbackRate = nativeRate;
               changed++;
+            }
+            if (targetRate > 16 && !v.paused && !v.ended && Number.isFinite(v.duration) && v.duration > 1) {
+              const extraStep = (targetRate - 16) * 1.8;
+              const nextTime = Math.min(v.duration - 0.5, v.currentTime + extraStep);
+              if (nextTime > v.currentTime) {
+                v.currentTime = nextTime;
+              }
             }
           }
           return { total: videos.length, changed };
         }"""
         for frame in page.frames:
             try:
-                res = frame.evaluate(js)
+                res = frame.evaluate(js, rate)
                 if res and res.get("changed", 0) > 0:
-                    log_key = f"{page.url}|{frame.url}"
+                    log_key = f"{page.url}|{frame.url}|{rate}"
                     if log_key not in self.speed_logged_keys:
                         self.speed_logged_keys.add(log_key)
-                        self.say("Video oynatma hızı otomatik 2x olarak ayarlandı.")
+                        self.say(f"Video oynatma hızı otomatik {rate:g}x olarak ayarlandı.")
             except Exception:
                 continue
 
@@ -476,8 +490,8 @@ class AutoPilotWorker(QThread):
                                 self.say("BTK sekmesi: " + report)
 
                             try:
-                                if self.speed_2x:
-                                    self.ensure_2x_speed(page)
+                                if self.speed_rate > 0:
+                                    self.ensure_playback_speed(page)
                                 rows = self.get_rows(page)
                                 if rows:
                                     found_course = True
@@ -664,14 +678,31 @@ class MainWindow(QMainWindow):
         control_layout.setSpacing(12)
 
         checks_row = QHBoxLayout()
-        checks_row.setSpacing(24)
+        checks_row.setSpacing(20)
         self.auto_check = QCheckBox("Yeni tik algılandığında sıradaki derse otomatik geç")
         self.auto_check.setChecked(True)
-        self.speed_2x_check = QCheckBox("Videoyu otomatik 2x hızda oynat")
-        self.speed_2x_check.setChecked(True)
+        speed_lbl = QLabel("Video Hızı:")
+        speed_lbl.setObjectName("statLabel")
+        self.speed_combo = QComboBox()
+        self.speed_combo.setObjectName("speedCombo")
+        for label, rate in [
+            ("1x (Normal)", 1.0),
+            ("1.5x", 1.5),
+            ("2x", 2.0),
+            ("3x", 3.0),
+            ("5x", 5.0),
+            ("10x", 10.0),
+            ("16x", 16.0),
+            ("20x", 20.0),
+            ("30x", 30.0),
+            ("50x", 50.0),
+        ]:
+            self.speed_combo.addItem(label, rate)
+        self.speed_combo.setCurrentIndex(2)
         checks_row.addWidget(self.auto_check)
-        checks_row.addWidget(self.speed_2x_check)
         checks_row.addStretch()
+        checks_row.addWidget(speed_lbl)
+        checks_row.addWidget(self.speed_combo)
         control_layout.addLayout(checks_row)
 
         buttons = QHBoxLayout()
@@ -727,7 +758,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.clicked.connect(self.stop)
         self.clear_btn.clicked.connect(self.output.clear)
         self.auto_check.toggled.connect(self.sync_setting_cards)
-        self.speed_2x_check.toggled.connect(self.sync_setting_cards)
+        self.speed_combo.currentIndexChanged.connect(self.sync_setting_cards)
         self.theme_combo.currentTextChanged.connect(self.apply_theme)
         self.apply_theme("Klasik Altın")
 
@@ -757,7 +788,7 @@ class MainWindow(QMainWindow):
                 font-size: 12px;
                 color: {t['subtitle']};
             }}
-            QComboBox#themeCombo {{
+            QComboBox#themeCombo, QComboBox#speedCombo {{
                 background: {t['card']};
                 color: #eef3ff;
                 border: 1px solid {t['header_border']};
@@ -767,11 +798,11 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
                 min-width: 115px;
             }}
-            QComboBox#themeCombo::drop-down {{
+            QComboBox#themeCombo::drop-down, QComboBox#speedCombo::drop-down {{
                 border: none;
                 width: 20px;
             }}
-            QComboBox#themeCombo QAbstractItemView {{
+            QComboBox#themeCombo QAbstractItemView, QComboBox#speedCombo QAbstractItemView {{
                 background: {t['card']};
                 color: #eef3ff;
                 border: 1px solid {t['header_border']};
@@ -913,10 +944,13 @@ class MainWindow(QMainWindow):
             }}
         """)
 
-    # // Ayar kutularındaki değişiklikleri üstteki özet kartlara yansıtır - alper kaan
+    # // Ayar kutularındaki değişiklikleri üstteki özet kartlara ve çalışan işçiye yansıtır - alper kaan
     def sync_setting_cards(self):
-        self.speed_value.setText("2.0x Aktif" if self.speed_2x_check.isChecked() else "Normal (1.0x)")
+        rate = float(self.speed_combo.currentData() or 2.0)
+        self.speed_value.setText("Normal (1.0x)" if rate == 1.0 else f"{rate:g}x Aktif")
         self.auto_value.setText("Açık" if self.auto_check.isChecked() else "Kapalı")
+        if self.worker and self.worker.isRunning():
+            self.worker.set_speed_rate(rate)
 
     # // Durum rozetinin metnini ve rengini çalışma durumuna göre günceller - alper kaan
     def set_badge(self, text, bg, fg, border):
@@ -938,7 +972,7 @@ class MainWindow(QMainWindow):
             return
         self.worker = AutoPilotWorker(
             self.auto_check.isChecked(),
-            self.speed_2x_check.isChecked(),
+            float(self.speed_combo.currentData() or 2.0),
         )
         self.worker.log.connect(self.output.append)
         self.worker.status.connect(lambda value: self.status.setText("Durum: " + value))
